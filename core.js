@@ -15,7 +15,8 @@ const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 function normalizeUrl(u) {
   u = (u || '').trim();
   if (!u) return '';
-  if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return u; // уже со схемой (http, https, ftp, smb…)
+  // уже со схемой (http, smb, mailto…); «nas:5000» — это хост с портом, а не схема
+  if (/^(tel|sms):/i.test(u) || /^[a-z][a-z0-9+.-]*:(?!\d{1,5}([/?#]|$))/i.test(u)) return u;
   if (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(u)) return 'http://' + u;
   // grafana.lan:3000, nas:5000, pve.home — в локалке почти всегда http
   const host = u.split(/[/:?#]/)[0];
@@ -165,7 +166,7 @@ function detectLang() { return /^(ru|uk|be|kk)/i.test((G.navigator && navigator.
 function setLang(l) { curLang = (l === 'ru' || l === 'en') ? l : detectLang(); }
 function t(key, ...a) {
   let s = (DICT[curLang || detectLang()] || DICT.en)[key] ?? DICT.en[key] ?? key;
-  a.forEach((v) => { s = s.replace('%s', v); });
+  a.forEach((v) => { s = s.replace('%s', () => v); }); // функция: в названии могут быть $& и т.п.
   return s;
 }
 
@@ -451,7 +452,8 @@ function defaultState() {
   setLang('auto');
   const ru = (curLang || detectLang()) === 'ru';
   return {
-    v: 2, ts: Date.now(), settings: defaultSettings(),
+    // ts: 1 — нетронутый начальный стол всегда старее данных, которые ещё едут из sync
+    v: 2, ts: 1, settings: defaultSettings(),
     groups: [
       { id: uid(), kind: 'links', title: 'Homelab', view: 'list', span: 1, items: [
         { id: uid(), title: 'Proxmox', url: 'https://192.168.1.2:8006', desc: ru ? 'Гипервизор' : 'Hypervisor' },
@@ -502,6 +504,7 @@ function sanitize(s) {
     const base = newGroup(g.kind);
     const out = Object.assign(base, g);
     out.id = out.id || uid();
+    out.title = String(out.title || '');
     out.span = clamp(+out.span || 1, 1, 4);
     if (!bids.has(out.board)) out.board = s.boards[0].id;
     if (out.kind === 'links') {
@@ -512,7 +515,7 @@ function sanitize(s) {
       }));
       if (!['tiles', 'list', 'compact'].includes(out.view)) out.view = 'tiles';
     }
-    if (out.kind === 'todo') out.items = (Array.isArray(out.items) ? out.items : []).map((x) => ({ id: x.id || uid(), text: String(x.text || ''), done: !!x.done }));
+    if (out.kind === 'todo') out.items = (Array.isArray(out.items) ? out.items : []).filter(Boolean).map((x) => ({ id: x.id || uid(), text: String(x.text || ''), done: !!x.done }));
     return out;
   });
   return s;
@@ -566,7 +569,7 @@ function migrateV1(old) {
 
 // ---------- хранилище ----------
 // local: полное состояние; sync: то же, порезанное на куски (квота ~100 КБ, ~8 КБ на ключ)
-const KEY = 'rdb2', SYNC_PREFIX = 'rdb2_', SYNC_CHUNK = 6000, INBOX = 'rdb2_inbox', BG_UPLOAD = 'rdb2_bgfile';
+const KEY = 'rdb2', SYNC_PREFIX = 'rdb2_', SYNC_CHUNK = 6000, SYNC_ITEM = 7600, SYNC_TOTAL = 98000, SYNC_MAX = 24, INBOX = 'rdb2_inbox', BG_UPLOAD = 'rdb2_bgfile';
 const OLD_LS = 'browser-desktop-v1', OLD_SYNC = 'rdb_';
 const area = (name) => (ext && ext.storage && ext.storage[name]) || null;
 async function aget(name, keys) {
@@ -577,6 +580,8 @@ async function aget(name, keys) {
 async function aset(name, obj) { const a = area(name); if (a) await a.set(obj); }
 async function aremove(name, keys) { const a = area(name); if (a) { try { await a.remove(keys); } catch {} } }
 
+// сколько строка займёт в sync: квота считается в байтах UTF-8 (кириллица — 2, эмодзи — 4), а «<» Chrome пишет как \u003C
+const syncBytes = (s) => new TextEncoder().encode(JSON.stringify(s)).length + 5 * (s.split('<').length - 1);
 async function readSyncChunks(prefix) {
   const m = await aget('sync', prefix + 'meta');
   const meta = m[prefix + 'meta'];
@@ -623,23 +628,26 @@ const store = {
   },
   async saveSync(json, ts) {
     if (!area('sync')) return;
-    // лимит sync: ~8 КБ на ключ с учётом экранирования, ~100 КБ всего
+    // лимит sync: 8 КБ на ключ, 100 КБ всего
     const chunks = [];
-    let i = 0;
+    let i = 0, total = 0;
     while (i < json.length) {
       let n = Math.min(SYNC_CHUNK, json.length - i);
-      while (JSON.stringify(json.substr(i, n)).length > 7600) n = Math.floor(n * 0.85);
-      chunks.push(json.substr(i, n));
+      let size = syncBytes(json.slice(i, i + n));
+      while (size > SYNC_ITEM) { n = Math.floor(n * 0.85); size = syncBytes(json.slice(i, i + n)); }
+      // не режем эмодзи пополам: половинка суррогатной пары портится при записи
+      if (i + n < json.length && /[\uD800-\uDBFF]/.test(json[i + n - 1])) n--;
+      chunks.push(json.slice(i, i + n));
       i += n;
+      total += size;
+      if (total > SYNC_TOTAL || chunks.length > SYNC_MAX) return; // не влезает — остаётся локально
     }
-    if (chunks.length > 12) return; // не влезает — остаётся локально
-    const old = (await aget('sync', SYNC_PREFIX + 'meta'))[SYNC_PREFIX + 'meta'];
     const obj = {};
     chunks.forEach((c, k) => { obj[SYNC_PREFIX + 'c' + k] = c; });
     obj[SYNC_PREFIX + 'meta'] = { n: chunks.length, ts };
     await aset('sync', obj);
     const stale = [];
-    for (let k = chunks.length; k < ((old && old.n) || 0); k++) stale.push(SYNC_PREFIX + 'c' + k);
+    for (let k = chunks.length; k < SYNC_MAX; k++) stale.push(SYNC_PREFIX + 'c' + k);
     if (stale.length) await aremove('sync', stale);
   },
   // после переноса старые ключи R.Db 1.x только занимают квоту sync

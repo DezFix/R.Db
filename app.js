@@ -12,6 +12,7 @@ const busyMeta = new Set(); // ссылки, для которых сейчас 
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
   if (props) for (const [k, v] of Object.entries(props)) {
+    if (v === false && (k === 'draggable' || k === 'spellcheck')) { el.setAttribute(k, 'false'); continue; } // тут «нет» надо сказать явно
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
     else if (k === 'text') el.textContent = v;
@@ -68,9 +69,15 @@ const ic = (name) => h('span', { class: 'ico', html: svg(name) });
 let saveTimer = 0;
 function save(rerender = true) {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => store.save(state), 250);
+  saveTimer = setTimeout(saveNow, 250);
   state.ts = Date.now();
   if (rerender) render();
+}
+// вкладку закрывают или уходят по ссылке — отложенную запись делаем сразу, иначе правка потеряется
+function saveNow() {
+  if (!saveTimer) return;
+  clearTimeout(saveTimer); saveTimer = 0;
+  store.save(state).catch((e) => console.warn('save', e));
 }
 function findGroup(id) { return state.groups.find((g) => g.id === id); }
 function findLink(id) {
@@ -115,15 +122,15 @@ function iconBox(l, cls = 'ic') {
   let urls = R.iconCandidates(l);
   const key = iconKey(l);
   const hit = cache.c.icon[key];
-  if (hit === '') return box; // уже знаем: картинки нет, только буква
-  if (hit) urls = [hit, ...urls.filter((u) => u !== hit)];
+  if (typeof hit === 'number' && Date.now() - hit < 864e5) return box; // недавно проверяли: картинки нет, только буква
+  if (hit && typeof hit === 'string') urls = [hit, ...urls.filter((u) => u !== hit)];
   if (!urls.length) return box;
   const img = h('img', { alt: '', draggable: false, decoding: 'async', referrerPolicy: 'no-referrer' });
   let i = 0;
   const next = () => {
     i++;
     if (i < urls.length) img.src = urls[i];
-    else { img.remove(); if (navigator.onLine) { cache.c.icon[key] = ''; cache.save(); } }
+    else { img.remove(); if (navigator.onLine) { cache.c.icon[key] = Date.now(); trimIconCache(); cache.save(); } }
   };
   img.onload = () => {
     // гугл отдаёт серый глобус 16px, если иконки нет — считаем это промахом
@@ -143,7 +150,7 @@ function trimIconCache() {
 }
 
 // ---------- фон ----------
-let bgShowA = true, bgTimer = 0;
+let bgShowA = true, bgTimer = 0, bgSeq = 0;
 const bgLocal = (() => { try { return JSON.parse(localStorage.getItem('rdb2_bg') || '{}') || {}; } catch { return {}; } })();
 function bgLocalSave() { try { localStorage.setItem('rdb2_bg', JSON.stringify(bgLocal)); } catch {} }
 function bgUrls() {
@@ -153,12 +160,14 @@ function bgUrls() {
 }
 async function showBg(force) {
   const b = state.settings.bg;
+  const seq = ++bgSeq; // пока грузилось фото, фон могли сменить — опоздавшее не показываем
+  clearTimeout(bgTimer);
   $('#dim').style.background = `rgba(${themeNow() === 'light' ? '236,239,245' : '6,8,12'},${b.dim / 100})`;
   document.documentElement.style.setProperty('--bg-blur', b.blur + 'px');
   const credit = $('#credit');
   credit.hidden = true;
   if (b.mode === 'color') return paintBg(b.color || R.BG_PRESETS[0], false);
-  if (b.mode === 'upload') { const f = await store.getBgFile(); return paintBg(f ? `url("${f}")` : R.BG_PRESETS[0], !!f); }
+  if (b.mode === 'upload') { const f = await store.getBgFile(); if (seq !== bgSeq) return; return paintBg(f ? `url("${f}")` : R.BG_PRESETS[0], !!f); }
   const list = bgUrls();
   const iv = +b.interval;
   const due = force || iv === 0 || (iv > 0 && Date.now() - (bgLocal.last || 0) > iv * 60e3);
@@ -179,14 +188,13 @@ async function showBg(force) {
   if (b.mode === 'curated') {
     credit.hidden = false;
     credit.textContent = `${t('photo')}: Unsplash`;
-    credit.href = url.split('?')[0].replace('images.unsplash.com/photo-', 'unsplash.com/photos/');
+    credit.href = 'https://unsplash.com/'; // по адресу файла страницу фото не найти: у неё другой id
   }
   // предзагрузка, чтобы фото не проявлялось полосами
   const pre = new Image();
-  pre.onload = () => paintBg(`url("${url}")`, true);
-  pre.onerror = () => paintBg(R.BG_PRESETS[0], false);
+  pre.onload = () => { if (seq === bgSeq) paintBg(`url("${url}")`, true); };
+  pre.onerror = () => { if (seq === bgSeq) paintBg(R.BG_PRESETS[0], false); };
   pre.src = url;
-  clearTimeout(bgTimer);
   if (iv > 0 && iv < 1440) bgTimer = setTimeout(() => showBg(true), iv * 60e3);
 }
 function paintBg(css, isImg) {
@@ -423,7 +431,7 @@ function quickAdd(url, groupId, extra = {}) {
   url = R.normalizeUrl(url);
   if (!url) return null;
   const g = ensureLinkGroup(groupId);
-  const l = { id: uid(), url, title: (extra.title && R.cleanTitle(extra.title, url)) || R.titleFromUrl(url) };
+  const l = { id: uid(), url, title: extra.title || R.titleFromUrl(url) }; // extra.title уже почищен или введён руками
   if (extra.fav && /^https?:/.test(extra.fav)) l.fav = extra.fav;
   g.items.push(l);
   save();
@@ -596,6 +604,12 @@ function widgetEl(g) {
   if (old && old.dataset.wkey === key) { kept.add(g.id); return old; }
   return h('div', { class: 'w-load', 'data-wid': g.id, 'data-wkey': key }, h('span', { class: 'spinner' }));
 }
+// доступ выдан: настройки те же, но виджет надо запустить заново
+function reloadWidget(id) {
+  const el = $(`#grid .w-load[data-wid="${id}"]`);
+  if (el) el.dataset.wkey = '';
+  render();
+}
 function loadWidgets() {
   state.groups.forEach((g) => {
     if (g.collapsed || kept.has(g.id)) return;
@@ -636,9 +650,11 @@ async function wWeather(g, el) {
   const out = [nowRow];
   const hours = clamp(+g.hours || 0, 0, 24);
   if (hours) {
-    const start = d.hourly.time.findIndex((x) => new Date(x) > new Date());
+    // время в ответе — местное для города, без пояса: сравниваем с «сейчас» в этом городе
+    const cityNow = Date.now() + (d.utc_offset_seconds || 0) * 1000;
+    const start = d.hourly.time.findIndex((x) => Date.parse(x + 'Z') > cityNow);
     const row = h('div', { class: 'wx-row' });
-    for (let i = start; i < start + hours && i < d.hourly.time.length; i += 3) {
+    for (let i = start; i >= 0 && i < start + hours && i < d.hourly.time.length; i += 3) {
       row.append(h('div', { class: 'wx-cell' }, h('span', { text: new Date(d.hourly.time[i]).toLocaleTimeString(loc, { hour: '2-digit', minute: '2-digit', hour12 }) }),
         h('span', { class: 'wx-ci', text: WMO(d.hourly.weather_code[i]) }), h('b', { text: Math.round(d.hourly.temperature_2m[i]) + '°' })));
     }
@@ -753,7 +769,7 @@ async function wCrypto(g, el) {
     if (!v) return h('div', { class: 'kv' }, h('span', { class: 'kv-k', text: c.toUpperCase() }), h('span', { class: 'kv-v', text: '—' }));
     const ch = v.usd_24h_change || 0;
     return h('div', { class: 'kv' }, h('span', { class: 'kv-k', text: c.toUpperCase() }),
-      h('span', { class: 'kv-v', text: '$' + v.usd.toLocaleString(undefined, { maximumFractionDigits: v.usd < 10 ? 4 : 0 }) }),
+      h('span', { class: 'kv-v', text: '$' + v.usd.toLocaleString(undefined, v.usd < 0.01 ? { maximumSignificantDigits: 3 } : { maximumFractionDigits: v.usd < 10 ? 4 : 0 }) }),
       h('span', { class: 'kv-d ' + (ch >= 0 ? 'up' : 'down'), text: (ch >= 0 ? '+' : '') + ch.toFixed(1) + '%' }));
   }));
 }
@@ -858,8 +874,12 @@ async function wRss(g, el) {
     const nodes = Array.from(doc.querySelectorAll('item, entry')).slice(0, 30);
     const pick = (n, sel) => { const x = n.querySelector(sel); return x ? x.textContent.trim() : ''; };
     const items = nodes.map((n) => {
-      const ln = n.querySelector('link');
-      return { t: pick(n, 'title'), u: (ln && (ln.getAttribute('href') || ln.textContent.trim())) || '', d: Date.parse(pick(n, 'pubDate') || pick(n, 'updated') || pick(n, 'published') || pick(n, 'date')) || 0 };
+      // в Atom ссылок несколько: нужна статья (alternate), а не комментарии или edit
+      const ln = n.querySelector('link[rel="alternate"], link:not([rel])') || n.querySelector('link');
+      const lu = (ln && (ln.getAttribute('href') || ln.textContent.trim())) || '';
+      let u = '';
+      try { u = lu && new URL(lu, g.feed).href; } catch {}
+      return { t: pick(n, 'title'), u: /^https?:/.test(u) ? u : '', d: Date.parse(pick(n, 'pubDate') || pick(n, 'updated') || pick(n, 'published') || pick(n, 'date')) || 0 };
     }).filter((x) => x.t && x.u);
     rec = { t: Date.now(), items, title: pick(doc, 'channel > title') || pick(doc, 'feed > title') };
     (cache.c.rss = cache.c.rss || {})[g.feed] = rec; cache.save();
@@ -876,7 +896,10 @@ async function wRss(g, el) {
 // С доступом к сайту расширение снимает эти заголовки, но только для фреймов внутри своей же страницы.
 const dnr = () => (ext && ext.declarativeNetRequest && ext.declarativeNetRequest.updateDynamicRules ? ext.declarativeNetRequest : null);
 async function frameRules() { try { return (await dnr().getDynamicRules()) || []; } catch { return []; } }
-async function allowFraming(url) {
+// по очереди: номер нового правила берём из уже существующих, параллельные вызовы брали один и тот же
+let framing = Promise.resolve();
+function allowFraming(url) { return (framing = framing.then(() => addFrameRule(url), () => addFrameRule(url))); }
+async function addFrameRule(url) {
   const u = R.parseUrl(url);
   if (!dnr() || !u) return false;
   const host = u.hostname.toLowerCase();
@@ -969,7 +992,7 @@ async function wTopsites(g, el) {
   try { ok = !!(ext && ext.permissions && await ext.permissions.contains({ permissions: ['topSites'] })); } catch {}
   if (!ok || !ext.topSites) {
     el.replaceChildren(h('div', { class: 'grant' }, h('span', { class: 'w-msg', text: t('noAccess') }),
-      h('button', { class: 'btn ghost sm', text: t('grant'), onclick: async () => { if (await ext.permissions.request({ permissions: ['topSites'] }).catch(() => false)) render(); } })));
+      h('button', { class: 'btn ghost sm', text: t('grant'), onclick: async () => { if (await ext.permissions.request({ permissions: ['topSites'] }).catch(() => false)) reloadWidget(g.id); } })));
     return;
   }
   const mine = new Set(linkGroups().flatMap((x) => x.items.map((l) => l.url.replace(/\/+$/, ''))));
@@ -1198,10 +1221,11 @@ function onDrop(e, g, card) {
     if (res) toast(t('added', g.title || t('kLinks')), t('edit'), () => openLinkDialog({ link: res.l }));
   }
 }
-// бросили ссылку мимо групп — в первую группу закладок
-document.addEventListener('dragover', (e) => { if (!drag && !e.defaultPrevented && Array.from(e.dataTransfer.types).includes('text/uri-list')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+// бросили ссылку мимо групп — в первую группу закладок; в полях ввода и диалогах перетаскивание обычное
+const ownDrop = (e) => !!(e.target.closest && e.target.closest('input,textarea,.todo-txt,dialog'));
+document.addEventListener('dragover', (e) => { if (!drag && !e.defaultPrevented && !ownDrop(e) && Array.from(e.dataTransfer.types).includes('text/uri-list')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
 document.addEventListener('drop', (e) => {
-  if (e.defaultPrevented || drag) return;
+  if (e.defaultPrevented || drag || ownDrop(e)) return;
   e.preventDefault();
   const url = externalUrl(e.dataTransfer);
   if (!url) return;
@@ -1364,7 +1388,8 @@ function startResize(e, g, card) {
   const paint = () => { badge.textContent = span >= cols ? t('wFull') : `${span} / ${cols}`; };
   paint();
   const move = (ev) => {
-    const n = clamp(Math.round((ev.clientX - left + GAP) / colW), 1, cols);
+    let n = clamp(Math.round((ev.clientX - left + GAP) / colW), 1, cols);
+    if (n > 3 && n < cols) n = n - 3 < cols - n ? 3 : cols; // бывает 1–3 колонки или вся ширина
     if (n === span) return;
     flip(() => { span = n; card.style.gridColumn = `span ${n}`; });
     paint();
@@ -1457,14 +1482,14 @@ function openBoardDialog({ b }) {
   });
 }
 function removeBoard(b) {
-  const bi = state.boards.indexOf(b);
+  const bi = state.boards.indexOf(b), bname = boardName(b); // имя «Стол N» зависит от места — берём до удаления
   if (bi < 0 || state.boards.length < 2) return;
   const gone = state.groups.map((g, i) => [g, i]).filter(([g]) => g.board === b.id);
   state.boards.splice(bi, 1);
   state.groups = state.groups.filter((g) => g.board !== b.id);
   if (board === b.id) board = null;
   save();
-  toast(t('deleted') + ': ' + boardName(b), t('undo'), () => {
+  toast(t('deleted') + ': ' + bname, t('undo'), () => {
     state.boards.splice(bi, 0, b);
     gone.forEach(([g, i]) => state.groups.splice(Math.min(i, state.groups.length), 0, g));
     save();
@@ -1508,10 +1533,12 @@ function stopHints() {
   document.body.classList.remove('hinting');
 }
 function hintKey(e) {
+  // не латинская раскладка: берём физическую клавишу
+  const ch = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : e.key.length === 1 && /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : '';
   if (e.key === 'Escape' || e.key === ' ') { stopHints(); return; }
   if (e.key === 'Backspace') { hints.typed = hints.typed.slice(0, -1); }
   else if (/^[1-9]$/.test(e.key) && !hints.typed) { const b = state.boards[+e.key - 1]; stopHints(); if (b) setBoard(b.id); return; }
-  else if (e.key.length === 1 && HINT_KEYS.includes(e.key.toLowerCase())) hints.typed += e.key.toLowerCase();
+  else if (ch) hints.typed += ch;
   else if (!['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) { stopHints(); return; }
   else return;
   const hit = hints.items.find((x) => x.key === hints.typed);
@@ -1741,6 +1768,7 @@ function openLinkDialog({ link, groupId, url: preUrl }) {
         const f = findLink(link.id);
         if (!f) return;
         if (vals.url !== f.l.url || vals.title !== f.l.title || vals.icon !== f.l.icon) delete cache.c.icon[iconKey(f.l)];
+        if ((R.parseUrl(vals.url) || {}).origin !== (R.parseUrl(f.l.url) || {}).origin) delete f.l.fav; // значок был от другого сайта
         Object.assign(f.l, vals);
         if (!vals.desc) delete f.l.desc;
         if (!vals.icon) delete f.l.icon;
@@ -1843,7 +1871,7 @@ function openGroupDialog({ group, kind }) {
       if (feed) {
         const u = R.normalizeUrl(feed.value);
         if (!u) { feed.focus(); return false; }
-        askOrigin(u).then(() => render()); // спрашиваем доступ, пока есть жест пользователя
+        askOrigin(u).then((ok) => ok && reloadWidget(tgt.id)); // спрашиваем доступ, пока есть жест пользователя
         if (u !== tgt.feed && cache.c.rss) delete cache.c.rss[u];
         tgt.feed = u;
       }
@@ -1851,7 +1879,7 @@ function openGroupDialog({ group, kind }) {
         const u = R.normalizeUrl(purl.value);
         if (!u) { purl.focus(); return false; }
         // доступ спрашиваем сразу, пока есть жест пользователя — тогда встраивание заработает с первого раза
-        if (embedUrl(u) === u) askOrigin(u).then((ok) => ok && allowFraming(u)).then(() => render());
+        if (embedUrl(u) === u) askOrigin(u).then((ok) => ok && allowFraming(u).then(() => reloadWidget(tgt.id)));
         tgt.url = u; tgt.height = +height.value;
       }
       if (srv) {
@@ -1865,13 +1893,13 @@ function openGroupDialog({ group, kind }) {
         if (tok) secrets[tgt.id] = { token: tok }; else delete secrets[tgt.id];
         saveSecrets();
         // доступ спрашиваем, пока есть клик пользователя
-        askOrigin(u).then((ok) => ok && allowFraming(u)).then(() => render());
+        askOrigin(u).then((ok) => ok && allowFraming(u).then(() => reloadWidget(tgt.id)));
       }
       if (count) tgt.count = +count.value;
       if (zones) tgt.zones = zones.value.split(',').map((z) => z.trim()).filter((z) => parseZone(z));
       if (events) tgt.events = events.value.split('\n').map((l) => /^\s*(\d{4}-\d{2}-\d{2})\s+(.+)$/.exec(l)).filter(Boolean).map((m) => ({ date: m[1], title: m[2].trim() }));
       if (repos) tgt.repos = repos.value.split(/[\s,;]+/).map((r) => r.trim()).filter(Boolean);
-      if (g.kind === 'topsites' && ext && ext.permissions) ext.permissions.request({ permissions: ['topSites'] }).then((ok) => ok && render()).catch(() => {});
+      if (g.kind === 'topsites' && ext && ext.permissions) ext.permissions.request({ permissions: ['topSites'] }).then((ok) => ok && reloadWidget(tgt.id)).catch(() => {});
       if (!editing) { tgt.board = curBoard(); state.groups.push(tgt); }
       save();
       if (!editing) requestAnimationFrame(() => $(`[data-gid="${tgt.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
@@ -1884,11 +1912,11 @@ const ENGINES = {
   google: ['Google', 'https://www.google.com/search?q=%s'], duck: ['DuckDuckGo', 'https://duckduckgo.com/?q=%s'],
   bing: ['Bing', 'https://www.bing.com/search?q=%s'], yandex: ['Яндекс', 'https://yandex.ru/search/?text=%s'],
   brave: ['Brave', 'https://search.brave.com/search?q=%s'], startpage: ['Startpage', 'https://www.startpage.com/do/search?q=%s'],
-  perplexity: ['Perplexity', 'https://www.perplexity.ai/search?q=%s'], custom: [t('sEngineCustom'), ''],
+  perplexity: ['Perplexity', 'https://www.perplexity.ai/search?q=%s'], custom: ['', ''], // название — в настройках, когда язык уже известен
 };
 function openSettings() {
   const s = state.settings;
-  const live = () => { save(); applySettings(); };
+  const live = () => { applySettings(); save(); }; // сначала ширина страницы и язык, потом колонки
   const chk = (key, label, after) => {
     const c = h('input', { type: 'checkbox', checked: !!s[key] });
     c.addEventListener('change', () => { s[key] = c.checked; live(); after && after(); });
@@ -1948,7 +1976,7 @@ function openSettings() {
     bgBox);
   paintBgBox();
   // поведение
-  const eng = select(Object.entries(ENGINES).map(([k, [l]]) => [k, l]), s.engine);
+  const eng = select(Object.entries(ENGINES).map(([k, [l]]) => [k, l || t('sEngineCustom')]), s.engine);
   const engC = h('input', { type: 'text', value: s.engineCustom, placeholder: 'https://example.com/search?q=%s', hidden: s.engine !== 'custom' });
   eng.onchange = () => { s.engine = eng.value; engC.hidden = s.engine !== 'custom'; save(false); };
   engC.onchange = () => { s.engineCustom = engC.value.trim(); save(false); };
@@ -1975,7 +2003,7 @@ function openSettings() {
       h('button', { type: 'button', class: 'btn ghost', text: t('exportJson'), onclick: exportJson }),
       h('button', { type: 'button', class: 'btn ghost', text: t('importJson'), onclick: () => file.click() }),
       h('button', { type: 'button', class: 'btn ghost', text: t('importBm'), onclick: importBookmarks }),
-      h('button', { type: 'button', class: 'btn ghost danger', text: t('reset'), onclick: () => { if (confirm(t('confirmReset'))) { state = R.sanitize(R.defaultState()); board = null; save(); applySettings(); showBg(); openSettings(); } } }),
+      h('button', { type: 'button', class: 'btn ghost danger', text: t('reset'), onclick: () => { if (confirm(t('confirmReset'))) { state = R.sanitize(R.defaultState()); board = null; applySettings(); save(); tick(); showBg(); openSettings(); } } }),
       file));
   const ver = (ext && ext.runtime && ext.runtime.getManifest) ? ext.runtime.getManifest().version : '2';
   const about = h('section', { class: 'set' }, h('h3', { text: t('sAbout') }), h('p', { class: 'muted', text: `R.Db ${ver} — ${t('about')}` }),
@@ -2002,7 +2030,7 @@ async function importFile(f) {
     const s = Array.isArray(j.groups) ? R.sanitize(j) : R.migrateV1(j);
     if (!s) throw new Error('bad');
     state = s;
-    save(); applySettings(); showBg();
+    applySettings(); save(); tick(); showBg();
     dlg.close();
     toast(t('imported', state.groups.length));
   } catch { alert(t('importErr')); }
@@ -2045,7 +2073,8 @@ async function importBookmarks() {
       };
       take(pick, '');
       groups.forEach((x) => { x.board = curBoard(); });
-      state.groups.push(...groups.slice(0, 30));
+      groups.splice(30);
+      state.groups.push(...groups);
       save();
       toast(t('imported', groups.reduce((a, g) => a + g.items.length, 0)));
     },
@@ -2155,8 +2184,8 @@ if (ext && ext.storage && ext.storage.onChanged) {
   });
 }
 window.addEventListener('focus', () => { if (state) mergeInbox(); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) store.flushSync(); });
-window.addEventListener('pagehide', () => store.flushSync());
+document.addEventListener('visibilitychange', () => { if (document.hidden) { saveNow(); store.flushSync(); } });
+window.addEventListener('pagehide', () => { saveNow(); store.flushSync(); });
 
 const WIDGETS = { weather: wWeather, currency: wCurrency, crypto: wCrypto, clock: wClock, calendar: wCalendar, countdown: wCountdown,
   rss: wRss, iframe: wIframe, github: wGithub, topsites: wTopsites, server: wServer };

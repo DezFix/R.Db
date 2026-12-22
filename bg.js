@@ -93,6 +93,7 @@ async function checkServers() {
   const { state } = await store.load();
   const s = state.settings;
   if (!s.alerts || s.alerts === 'off') return setupAlarm();
+  if (navigator.onLine === false) return; // сети нет у нас самих — серверы ни при чём
   const targets = new Map(); // url -> название
   state.groups.forEach((g) => g.kind === 'links' && g.items.forEach((l) => { const u = pingTarget(l, s); if (u && !targets.has(u)) targets.set(u, l.title); }));
   const urls = [...targets.keys()];
